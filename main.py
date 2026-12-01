@@ -66,6 +66,23 @@ def process_packet_queue(packet_queue, aggregator):
 # TRAITEMENT DES ALERTES COMPORTEMENTALES
 # ============================================================
 
+def _report_behavior_alert(alert, result):
+    reasons = result.get("risk_reasons") or []
+    reason = "; ".join(map(str, reasons)) or result.get("detail") or alert.get("detail", "Alerte comportementale")
+    sent = evaluate_and_report(
+        source_ip=result.get("src_ip", alert.get("src_ip")),
+        risk_score=result.get("risk_score"),
+        attack_type=result.get("rf_label", "UNKNOWN"),
+        reason=reason,
+        features=alert.get("features"),
+        blockable=alert.get("blockable", True),
+    )
+    if sent:
+        logging.warning(
+            "ALERTE COMPORTEMENTALE TRANSMISE | IP=%s | CLASSE=%s | RISQUE=%s",
+            result.get("src_ip"), result.get("rf_label"), result.get("risk_score"),
+        )
+
 def process_behavior_alerts(aggregator):
 
     alerts = aggregator.flush_behavior_alerts()
@@ -75,6 +92,7 @@ def process_behavior_alerts(aggregator):
         try:
 
             result = evaluate_behavior(alert)
+            _report_behavior_alert(alert, result)
 
             logging.warning(
                 "ALERTE COMPORTEMENTALE | TYPE=%s | RESULTAT=%s",
@@ -103,6 +121,7 @@ def process_portscan_alerts(aggregator):
         try:
 
             result = evaluate_behavior(alert)
+            _report_behavior_alert(alert, result)
 
             logging.warning(
                 "ALERTE PORTSCAN | RESULTAT=%s",
@@ -217,9 +236,11 @@ def main():
     # 1. Initialisation IPSET
     # --------------------------------------------------------
 
-    ensure_set()
-
-    logging.info("IPSET initialise.")
+    if AUTO_BLOCK:
+        ensure_set()
+        logging.info("IPSET initialise.")
+    else:
+        logging.info("Blocage local inactif : aucune commande iptables/ipset necessaire.")
 
     # --------------------------------------------------------
     # 2. Initialisation de l'agrégateur

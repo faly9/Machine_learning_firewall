@@ -1,4 +1,6 @@
 
+import math
+
 from config import ANOMALY_THRESHOLD, AUTO_BLOCK
 
 from firewall.ipset_manager import (
@@ -114,6 +116,8 @@ def evaluate(src_ip, features, detectors):
 
     # Détection d'anomalies Half-Space Trees
     anomaly_score = detectors.anomaly_score(features)
+    if not math.isfinite(anomaly_score):
+        raise ValueError("Le score d'anomalie n'est pas fini.")
 
     is_anomaly = anomaly_score >= ANOMALY_THRESHOLD
 
@@ -150,6 +154,9 @@ def evaluate(src_ip, features, detectors):
         detection_type="ML"
     )
 
+    if decision == "NORMAL" and hasattr(detectors, "learn_normal"):
+        detectors.learn_normal(features)
+
     # Calcul du risque après insertion de l'événement
     risk, block_detail = _calculate_risk_and_block(
         src_ip,
@@ -175,7 +182,7 @@ def evaluate(src_ip, features, detectors):
 
 def evaluate_behavior(alert):
 
-    src_ip = alert.get("src_ip", "UNKNOWN")
+    src_ip = str(alert.get("src_ip") or "UNKNOWN").strip()
 
     detection = str(
         alert.get("detection", "UNKNOWN")
@@ -229,7 +236,7 @@ def evaluate_behavior(alert):
     # Il ne faut donc pas calculer le risque ou bloquer
     # une fausse adresse IP appelée "MULTIPLE".
 
-    if alert.get("blockable", True) is False or src_ip == "MULTIPLE":
+    if alert.get("blockable", True) is False or src_ip.upper() == "MULTIPLE":
 
         return {
             "event_id": event_id,

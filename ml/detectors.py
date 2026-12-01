@@ -1,6 +1,8 @@
 
 from pathlib import Path
 import math
+import threading
+from collections.abc import Mapping
 
 import joblib
 import pandas as pd
@@ -92,78 +94,59 @@ NEGATIVE_SENTINEL_FEATURES = {
 
 class Detectors:
 
+    @staticmethod
+    def _load_model(path):
+        data = joblib.load(path)
+        if isinstance(data, dict):
+            model = data.get("model")
+            features = list(data.get("features", []))
+            classes = [str(value) for value in data.get("classes", [])]
+            metadata = data
+        else:
+            model = data
+            features = [str(name) for name in getattr(model, "feature_names_in_", [])]
+            classes = [str(value) for value in getattr(model, "classes_", [])]
+            metadata = {"model": model, "features": features, "classes": classes}
+        if model is None or not callable(getattr(model, "predict", None)):
+            raise ValueError("Le modèle sauvegardé ne fournit pas predict().")
+        if features != EXPECTED_FEATURES:
+            raise ValueError("Le modèle doit utiliser les 23 caractéristiques dans leur ordre attendu.")
+        if getattr(model, "n_features_in_", None) != len(EXPECTED_FEATURES):
+            raise ValueError("Nombre incorrect de caractéristiques dans le Random Forest.")
+        model_features = [str(name) for name in getattr(model, "feature_names_in_", [])]
+        if model_features and model_features != EXPECTED_FEATURES:
+            raise ValueError("Les noms ou l'ordre des caractéristiques ne correspondent pas au modèle.")
+        model_classes = [str(value) for value in getattr(model, "classes_", [])]
+        if not classes or not model_classes or classes != model_classes:
+            raise ValueError("Les classes sauvegardées ne correspondent pas au Random Forest.")
+        if hasattr(model, "n_jobs"):
+            model.n_jobs = 1
+        return model, features, classes, metadata
+
     def __init__(self):
-
-        # Vérifier la présence du nouveau modèle
         if not MODEL_PATH.exists():
-            raise FileNotFoundError(
-                f"Nouveau modèle introuvable : {MODEL_PATH}"
-            )
+            raise FileNotFoundError(f"Modele Random Forest introuvable : {MODEL_PATH}")
 
-        # Charger le dictionnaire enregistré avec joblib
-        model_data = joblib.load(MODEL_PATH)
-
-        if not isinstance(model_data, dict):
-            raise ValueError(
-                "Format incorrect : le modèle doit être un dictionnaire."
-            )
-
-        # Récupérer le modèle et ses informations
-        self.rf = model_data["model"]
-        self.features = list(model_data["features"])
-        self.classes = list(model_data["classes"])
-
-        # Vérifier les caractéristiques
-        if self.features != EXPECTED_FEATURES:
-            raise ValueError(
-                "Les caractéristiques du modèle ne correspondent "
-                "pas aux 23 caractéristiques attendues."
-            )
-
-        if len(self.features) != 23:
-            raise ValueError(
-                f"Nombre incorrect de caractéristiques : {len(self.features)}"
-            )
-
-        # Vérifier le nombre de caractéristiques du Random Forest
-        if getattr(self.rf, "n_features_in_", None) != len(self.features):
-            raise ValueError(
-                "Le nombre de caractéristiques du modèle Random Forest "
-                "est incorrect."
-            )
-
-        # Vérifier les noms si scikit-learn les a enregistrés
-        model_features = list(
-            getattr(self.rf, "feature_names_in_", [])
-        )
-
-        if model_features and model_features != self.features:
-            raise ValueError(
-                "L'ordre des caractéristiques du modèle est incorrect."
-            )
+        self._model_lock = threading.RLock()
+        self.rf, self.features, self.classes, metadata = self._load_model(MODEL_PATH)
 
         print("=" * 55)
-        print("NOUVEAU RANDOM FOREST CHARGE")
+        print("RANDOM FOREST CHARGE")
         print("=" * 55)
-
-        print(f"Modèle : {MODEL_PATH.name}")
-        print(f"Caractéristiques : {len(self.features)}")
+        print(f"Modele : {MODEL_PATH.name}")
+        print(f"Caracteristiques : {len(self.features)}")
         print(f"Nombre de classes : {len(self.classes)}")
-        print(f"Accuracy enregistrée : {model_data.get('accuracy')}")
-
+        print(f"Accuracy enregistree : {metadata.get('accuracy')}")
         print("\nClasses reconnues :")
-
         for classe in self.classes:
             print(f" - {classe}")
 
-        # Détecteur d'anomalies non supervisé
         self.hst = anomaly.HalfSpaceTrees(
             n_trees=25,
             height=8,
             window_size=250,
-            seed=42
+            seed=42,
         )
-
         self.hst_seen = 0
 
     # ========================================================
@@ -171,6 +154,9 @@ class Detectors:
     # ========================================================
 
     def prepare_features(self, features):
+
+        if not isinstance(features, Mapping):
+            raise TypeError("Features must be provided as a mapping.")
 
         missing = [
             name for name in self.features
@@ -230,7 +216,8 @@ class Detectors:
             columns=self.features
         )
 
-        prediction = self.rf.predict(x)[0]
+        with self._model_lock:
+            prediction = self.rf.predict(x)[0]
 
         return str(prediction)
 
@@ -267,49 +254,19 @@ class Detectors:
 
         x = self.normalize(features)
 
-        # Evaluer avant l'apprentissage
-        score = float(self.hst.score_one(x))
+        return float(self.hst.score_one(x))
 
-        # Apprentissage progressif
-        self.hst.learn_one(x)
-
+    def learn_normal(self, features):
+        """Update anomaly baseline only after a benign, low-anomaly flow."""
+        self.hst.learn_one(self.normalize(features))
         self.hst_seen += 1
-
-        return score
 
     # ========================================================
     # RECHARGEMENT DU RANDOM FOREST
     # ========================================================
 
     def reload_model(self):
-
-        model_data = joblib.load(MODEL_PATH)
-
-        if not isinstance(model_data, dict):
-            raise ValueError(
-                "Format incorrect du nouveau modèle."
-            )
-
-        new_features = list(model_data["features"])
-        new_classes = list(model_data["classes"])
-        new_rf = model_data["model"]
-
-        if new_features != EXPECTED_FEATURES:
-            raise ValueError(
-                "Le nouveau modèle n'utilise pas "
-                "les 23 caractéristiques attendues."
-            )
-
-        if getattr(new_rf, "n_features_in_", None) != 23:
-            raise ValueError(
-                "Nombre incorrect de caractéristiques."
-            )
-
-        # Remplacement du modèle uniquement après vérification.
-        self.rf = new_rf
-        self.features = new_features
-        self.classes = new_classes
-
-        print(
-            "[AUTO-LEARNING] Random Forest rechargé avec succès."
-        )
+        new_rf, new_features, new_classes, _ = self._load_model(MODEL_PATH)
+        with self._model_lock:
+            self.rf, self.features, self.classes = new_rf, new_features, new_classes
+        print("[AUTO-LEARNING] Random Forest reloaded successfully.")

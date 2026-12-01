@@ -10,7 +10,8 @@ def evaluate_and_report(
     risk_score,
     attack_type,
     reason,
-    features=None
+    features=None,
+    blockable=True,
 ):
     """
     Signale les IP présentant un risque élevé.
@@ -19,7 +20,16 @@ def evaluate_and_report(
     Cette fonction ne bloque jamais directement une IP.
     """
 
-    if risk_score < RISK_THRESHOLD:
+    is_collective_ddos = (
+        str(source_ip).upper() == "MULTIPLE"
+        and str(attack_type).upper() == "DDOS"
+        and blockable is False
+    )
+
+    if risk_score is None and is_collective_ddos:
+        risk_score = 100
+
+    if risk_score is None or risk_score < RISK_THRESHOLD:
         return False
 
     if attack_type in ("BENIGN", "NORMAL", "UNKNOWN"):
@@ -30,5 +40,6 @@ def evaluate_and_report(
         risk_score=risk_score,
         attack_type=attack_type,
         reason=reason,
-        features=features
+        features=features,
+        blockable=blockable,
     )

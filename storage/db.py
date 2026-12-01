@@ -10,6 +10,7 @@ from config import DB_PATH
 VALID_LABELS = {
     "BENIGN",
     "BOTNET",
+    "BRUTE_FORCE",
     "DDOS",
     "DOS",
     "FTP_BRUTE_FORCE",
@@ -61,6 +62,7 @@ def connect():
         "dst_ip": "TEXT",
         "risk_score": "REAL",
         "risk_reason": "TEXT",
+        "external_alert_id": "INTEGER",
     }
 
     for column, sql_type in migrations.items():
@@ -77,6 +79,15 @@ def connect():
             validated_label TEXT NOT NULL,
             comment TEXT,
             validated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY(event_id) REFERENCES events(id)
+        )
+    """)
+
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS imported_feedback (
+            external_alert_id INTEGER PRIMARY KEY,
+            event_id INTEGER NOT NULL UNIQUE,
+            imported_at DATETIME DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY(event_id) REFERENCES events(id)
         )
     """)
@@ -172,35 +183,64 @@ def add_event(
 
 def add_feedback(event_id, label, comment=""):
     label = label.strip().upper()
-
     if label not in VALID_LABELS:
         raise ValueError(f"Classe invalide : {label}")
-
     con = connect()
-
-    exists = con.execute(
-        "SELECT id FROM events WHERE id = ?",
-        (event_id,),
-    ).fetchone()
-
-    if not exists:
+    try:
+        if not con.execute("SELECT id FROM events WHERE id = ?", (event_id,)).fetchone():
+            raise ValueError(f"Événement {event_id} introuvable")
+        con.execute("""
+            INSERT INTO event_feedback (event_id, validated_label, comment)
+            VALUES (?, ?, ?)
+            ON CONFLICT(event_id) DO UPDATE SET
+                validated_label = excluded.validated_label,
+                comment = excluded.comment,
+                validated_at = CURRENT_TIMESTAMP
+        """, (event_id, label, comment))
+        con.commit()
+    finally:
         con.close()
-        raise ValueError(f"Événement {event_id} introuvable")
 
-    con.execute("""
-        INSERT INTO event_feedback (
-            event_id, validated_label, comment
-        )
-        VALUES (?, ?, ?)
-        ON CONFLICT(event_id) DO UPDATE SET
-            validated_label = excluded.validated_label,
-            comment = excluded.comment,
-            validated_at = CURRENT_TIMESTAMP
-    """, (event_id, label, comment))
 
-    con.commit()
-    con.close()
-
+def import_external_feedback(alert_id, source_ip, predicted_label, label, features, comment=""):
+    """Importe une décision Sentinel une seule fois dans la base du moteur."""
+    from learning.dataset_manager import _clean_features
+    clean = _clean_features(features)
+    normalized = str(label).strip().upper()
+    if clean is None or normalized not in VALID_LABELS:
+        return None
+    con = connect()
+    try:
+        existing = con.execute(
+            "SELECT event_id FROM imported_feedback WHERE external_alert_id = ?",
+            (int(alert_id),),
+        ).fetchone()
+        if existing:
+            return int(existing["event_id"])
+        values = {
+            "src_ip": source_ip, "decision": "IMPORTED_FEEDBACK",
+            "rf_label": str(predicted_label or "UNKNOWN"), "anomaly_score": None,
+            "detail": f"Retour Sentinel #{alert_id}",
+            "features_json": json.dumps(clean, allow_nan=False),
+            "detection_type": "ADMIN_FEEDBACK",
+            "external_alert_id": int(alert_id),
+            "duration": clean.get("Flow Duration"),
+            "packets": clean.get("Total Fwd Packets", 0) + clean.get("Total Backward Packets", 0),
+            "bytes": clean.get("Total Length of Fwd Packets", 0) + clean.get("Total Length of Bwd Packets", 0),
+            "syn_packets": clean.get("SYN Flag Count"),
+        }
+        columns = {row["name"] for row in con.execute("PRAGMA table_info(events)")}
+        selected = [(key, value) for key, value in values.items() if key in columns]
+        column_sql = ", ".join(f'"{key}"' for key, _ in selected)
+        marks = ", ".join("?" for _ in selected)
+        cursor = con.execute(f"INSERT INTO events ({column_sql}) VALUES ({marks})", [value for _, value in selected])
+        event_id = cursor.lastrowid
+        con.execute("INSERT INTO event_feedback (event_id, validated_label, comment) VALUES (?, ?, ?)", (event_id, normalized, comment))
+        con.execute("INSERT INTO imported_feedback (external_alert_id, event_id) VALUES (?, ?)", (int(alert_id), event_id))
+        con.commit()
+        return event_id
+    finally:
+        con.close()
 
 def recent_events(limit=100):
     con = connect()

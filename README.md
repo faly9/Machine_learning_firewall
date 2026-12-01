@@ -3,7 +3,7 @@
 Prototype pédagogique IPv4 : Scapy -> agrégation en fenêtres -> Random Forest (si modèle disponible) + River HalfSpaceTrees -> moteur de décision -> ipset/iptables -> SQLite/FastAPI.
 
 ## Important
-- Le projet démarre en **observe-only** (`AUTO_BLOCK=false`). Il ne bloque rien tant que vous n'avez pas validé la capture, les caractéristiques et les seuils.
+- Le projet reste en **observe-only** (`AUTO_BLOCK=false`) : le moteur ML ne bloque jamais directement une IP. Le blocage passe uniquement par une approbation explicite dans Sentinel.
 - À utiliser uniquement sur votre réseau de laboratoire autorisé.
 - Ne remplacez pas les règles de production. Sauvegardez d'abord `iptables-save`.
 - Le modèle n'apprend pas automatiquement les événements suspects. Les observations ne sont apprises par HST que si elles sont considérées normales par la politique; adaptez et validez ce mécanisme.
@@ -97,7 +97,7 @@ Attention : un CSV CIC-IDS2017 brut n'a pas automatiquement ces colonnes. Il fau
 2. Vérifier que les événements arrivent dans SQLite et `/events`.
 3. Générer du trafic normal puis un scan limité dans le lab.
 4. Comparer les scores, ajuster les seuils, mesurer faux positifs/faux négatifs.
-5. Seulement après validation, activer `AUTO_BLOCK=true`.
+5. Valider ou rejeter les alertes depuis Sentinel. Une approbation explicite déclenche le mécanisme de blocage existant.
 6. Tester l'expiration ipset et le déblocage manuel :
 ```bash
 sudo ipset list AI_BLOCKED

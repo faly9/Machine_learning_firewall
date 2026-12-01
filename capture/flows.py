@@ -1,4 +1,5 @@
 from collections import defaultdict, deque
+import math
 from time import monotonic
 from statistics import mean, pstdev
 
@@ -308,7 +309,7 @@ class WindowAggregator:
                 f"{self.behavior_window_seconds} secondes"
             ),
             timestamp,
-            decision="MALICIOUS",
+            decision="SUSPECT",
             attempts=len(events),
             destination_port=dst_port
         )
@@ -577,7 +578,12 @@ class WindowAggregator:
 
         ip = pkt[IP]
 
-        timestamp = float(pkt.time)
+        try:
+            timestamp = float(pkt.time)
+        except (AttributeError, TypeError, ValueError):
+            return
+        if not math.isfinite(timestamp):
+            return
 
         # ----------------------------------------------------
         # TCP
@@ -926,6 +932,8 @@ class WindowAggregator:
             "min_seg_size_forward": float(min_seg_size)
         }
 
+        if not all(math.isfinite(value) for value in features.values()):
+            raise ValueError("Flow produced non-finite model features")
         return features
 
     # ========================================================

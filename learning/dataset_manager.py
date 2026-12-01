@@ -6,17 +6,22 @@ import pandas as pd
 from storage.db import connect
 
 
-# Les classes doivent correspondre aux 9 classes du Random Forest.
+# Labels after in-memory normalization to the estimator's classes.
 RF_LABELS = {
     "BENIGN",
-    "BOTNET",
+    "BRUTE_FORCE",
     "DDOS",
     "DOS",
-    "FTP_BRUTE_FORCE",
-    "INFILTRATION",
     "PORTSCAN",
-    "SSH_BRUTE_FORCE",
     "WEB_ATTACK",
+}
+
+LABEL_ALIASES = {
+    "NORMAL": "BENIGN",
+    "0": "BENIGN",
+    "FTP_BRUTE_FORCE": "BRUTE_FORCE",
+    "SSH_BRUTE_FORCE": "BRUTE_FORCE",
+    "PORTSCAN_BEHAVIOR": "PORTSCAN",
 }
 
 FEATURES = [
@@ -93,11 +98,18 @@ def get_validated_samples():
             SELECT
                 e.id,
                 e.features_json,
-                f.validated_label
+                f.id AS feedback_id,
+                f.validated_label,
+                e.decision,
+                e.detection_type,
+                e.detail
             FROM events AS e
             INNER JOIN event_feedback AS f
                 ON f.event_id = e.id
             WHERE e.features_json IS NOT NULL
+              AND UPPER(COALESCE(e.decision, '')) NOT LIKE '%TEST%'
+              AND UPPER(COALESCE(e.detection_type, '')) NOT LIKE '%TEST%'
+              AND UPPER(COALESCE(e.detail, '')) NOT LIKE '%TEST%'
             ORDER BY e.id
         """).fetchall()
 
@@ -109,9 +121,9 @@ def get_validated_samples():
 
     for row in rows:
         label = str(row["validated_label"]).strip().upper()
+        label = LABEL_ALIASES.get(label, label)
 
-        # Les labels comportementaux non compatibles
-        # avec les 9 classes RF sont exclus.
+        # Les labels historiques non representes par le modele sont exclus.
         if label not in RF_LABELS:
             skipped += 1
             continue
@@ -130,6 +142,7 @@ def get_validated_samples():
 
         samples.append({
             "event_id": row["id"],
+            "feedback_id": row["feedback_id"],
             "label": label,
             "features": features,
         })

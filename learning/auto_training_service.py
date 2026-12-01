@@ -1,139 +1,175 @@
+"""Controlled, traceable retraining from administrator feedback."""
+import json
+import logging
+import os
+import shutil
+import tempfile
 import threading
 import time
+from datetime import datetime, timezone
 
 from storage.db import connect
 from learning.auto_trainer import train
-
+from learning.auto_trainer import MODEL_PATH
+from learning.dataset_manager import get_validated_samples
+from learning.alert_client import get_automation_settings, sync_feedback
 
 CHECK_INTERVAL_SECONDS = 3600
-MIN_NEW_VALIDATED_EVENTS = 50
+MIN_NEW_VALIDATED_EVENTS = 60
 
 
-def get_training_state():
-    connection = connect()
-
+def _initialize():
+    con = connect()
     try:
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS learning_state (
-                name TEXT PRIMARY KEY,
-                value TEXT NOT NULL
+        con.execute("CREATE TABLE IF NOT EXISTS learning_state (name TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS training_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, started_at TEXT NOT NULL,
+                finished_at TEXT, new_examples INTEGER NOT NULL DEFAULT 0,
+                training_examples INTEGER, classes TEXT, status TEXT NOT NULL,
+                result TEXT, error TEXT
             )
         """)
-
-        row = connection.execute("""
-            SELECT value
-            FROM learning_state
-            WHERE name = 'last_feedback_id'
-        """).fetchone()
-
-        connection.commit()
-
-        return int(row["value"]) if row else 0
-
+        con.commit()
     finally:
-        connection.close()
+        con.close()
 
 
-def get_feedback_progress(last_id):
-    connection = connect()
-
+def _state(name, default=None):
+    _initialize()
+    con = connect()
     try:
-        row = connection.execute("""
-            SELECT
-                COUNT(*) AS total,
-                COALESCE(MAX(id), 0) AS max_id
-            FROM event_feedback
-            WHERE id > ?
-        """, (last_id,)).fetchone()
-
-        return int(row["total"]), int(row["max_id"])
-
+        row = con.execute("SELECT value FROM learning_state WHERE name = ?", (name,)).fetchone()
+        return row["value"] if row else default
     finally:
-        connection.close()
+        con.close()
 
 
-def save_training_state(last_id):
-    connection = connect()
-
+def _set_state(name, value):
+    con = connect()
     try:
-        connection.execute("""
-            INSERT INTO learning_state (name, value)
-            VALUES ('last_feedback_id', ?)
-            ON CONFLICT(name)
-            DO UPDATE SET value = excluded.value
-        """, (str(last_id),))
-
-        connection.commit()
-
+        con.execute("INSERT INTO learning_state(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value", (name, str(value)))
+        con.commit()
     finally:
-        connection.close()
+        con.close()
+
+
+def get_training_status():
+    _initialize()
+    con = connect()
+    try:
+        last = con.execute("SELECT * FROM training_runs ORDER BY id DESC LIMIT 1").fetchone()
+        last_id = int(_state("last_feedback_id", "0"))
+        samples = get_validated_samples()
+        eligible_ids = [s["feedback_id"] for s in samples if s.get("feedback_id") is not None]
+        pending = sum(fid > last_id for fid in eligible_ids)
+        return {
+            "status": last["status"] if last else _state("service_status", "waiting"),
+            "last_run": dict(last) if last else None,
+            "new_usable_examples": pending,
+            "minimum_examples": int(_state("minimum_examples", MIN_NEW_VALIDATED_EVENTS)),
+            "eligible_feedback": len(samples),
+        }
+    finally:
+        con.close()
+
+
+def run_training_once(detectors, min_new=None):
+    """One cycle used by the daemon and deterministic verification."""
+    _initialize()
+    settings = get_automation_settings()
+    if settings is None:
+        _set_state("service_status", "unavailable")
+        return {"status": "unavailable", "new_examples": 0}
+    if settings and not settings.get("learning_enabled", True):
+        _set_state("service_status", "disabled")
+        return {"status": "disabled", "new_examples": 0}
+    if min_new is None:
+        min_new = int((settings or {}).get("learning_threshold", MIN_NEW_VALIDATED_EVENTS))
+    sync_feedback()
+    last_id = int(_state("last_feedback_id", "0"))
+    samples = get_validated_samples()
+    new = [s for s in samples if s.get("feedback_id") is not None and s["feedback_id"] > last_id]
+    _set_state("new_usable_examples", len(new))
+    _set_state("minimum_examples", min_new)
+    _set_state("service_status", "waiting" if len(new) < min_new else "ready")
+    max_id = max((s["feedback_id"] for s in new), default=last_id)
+    if len(new) < min_new:
+        return {"status": "waiting", "new_examples": len(new), "minimum_examples": min_new}
+
+    started = datetime.now(timezone.utc).isoformat()
+    con = connect()
+    try:
+        cur = con.execute("INSERT INTO training_runs(started_at,new_examples,status) VALUES(?,?,?)", (started, len(new), "running"))
+        run_id = cur.lastrowid
+        con.commit()
+    finally:
+        con.close()
+
+    backup_path = None
+    old_detector = {
+        "rf": getattr(detectors, "rf", None),
+        "features": getattr(detectors, "features", None),
+        "classes": getattr(detectors, "classes", None),
+    }
+    try:
+        if MODEL_PATH.exists():
+            handle, backup_path = tempfile.mkstemp(prefix="rf_previous_", suffix=".joblib", dir=MODEL_PATH.parent)
+            os.close(handle)
+            shutil.copy2(MODEL_PATH, backup_path)
+        success = train()
+        if not success:
+            status, detail = "rejected", "Le modèle candidat n'a pas satisfait les critères d'évaluation."
+        else:
+            detectors.reload_model()
+            status, detail = "success", "Modèle entraîné et rechargé."
+        con = connect()
+        try:
+            con.execute("UPDATE training_runs SET finished_at=?, training_examples=?, classes=?, status=?, result=? WHERE id=?",
+                        (datetime.now(timezone.utc).isoformat(), len(samples), json.dumps(sorted({s['label'] for s in samples})), status, detail, run_id))
+            con.execute("INSERT INTO learning_state(name,value) VALUES('service_status',?) ON CONFLICT(name) DO UPDATE SET value=excluded.value", (status,))
+            if status == "success":
+                con.execute("INSERT INTO learning_state(name,value) VALUES('last_feedback_id',?) ON CONFLICT(name) DO UPDATE SET value=excluded.value", (str(max_id),))
+                con.execute("INSERT INTO learning_state(name,value) VALUES('new_usable_examples','0') ON CONFLICT(name) DO UPDATE SET value='0'")
+            con.commit()
+        finally:
+            con.close()
+        if backup_path and os.path.exists(backup_path):
+            os.unlink(backup_path)
+            backup_path = None
+        return {"status": status, "new_examples": len(new), "result": detail}
+    except Exception as exc:
+        if backup_path and os.path.exists(backup_path):
+            os.replace(backup_path, MODEL_PATH)
+            backup_path = None
+        for name, value in old_detector.items():
+            if value is not None:
+                setattr(detectors, name, value)
+        con = connect()
+        try:
+            con.execute("UPDATE training_runs SET finished_at=?, status='failed', error=? WHERE id=?",
+                        (datetime.now(timezone.utc).isoformat(), str(exc)[:1000], run_id))
+            con.commit()
+        finally:
+            con.close()
+        _set_state("service_status", "failed")
+        raise
 
 
 def training_worker(detectors):
-    print("[AUTO-LEARNING] Service démarré.")
-
+    logging.info("[AUTO-LEARNING] Service démarré.")
     while True:
         try:
-            last_id = get_training_state()
-
-            new_count, current_max_id = get_feedback_progress(
-                last_id
-            )
-
-            print(
-                "[AUTO-LEARNING] Nouveaux événements validés :",
-                new_count
-            )
-
-            if new_count >= MIN_NEW_VALIDATED_EVENTS:
-
-                print(
-                    "[AUTO-LEARNING] Seuil atteint. "
-                    "Démarrage du réentraînement."
-                )
-
-                success = train()
-
-                if success:
-                    # Recharger le nouveau Random Forest
-                    # dans le détecteur déjà actif.
-                    detectors.reload_model()
-
-                    save_training_state(current_max_id)
-
-                    print(
-                        "[AUTO-LEARNING] Nouveau modèle chargé."
-                    )
-
-                else:
-                    print(
-                        "[AUTO-LEARNING] Modèle refusé. "
-                        "L'ancien modèle reste actif."
-                    )
-
-            else:
-                print(
-                    "[AUTO-LEARNING] En attente de nouvelles "
-                    "validations."
-                )
-
+            result = run_training_once(detectors)
+            logging.info("[AUTO-LEARNING] %s", result)
         except Exception:
-            import logging
-            logging.exception(
-                "[AUTO-LEARNING] Erreur du service."
-            )
-
-        time.sleep(CHECK_INTERVAL_SECONDS)
+            logging.exception("[AUTO-LEARNING] Erreur du service.")
+        settings = get_automation_settings()
+        interval = int((settings or {}).get("learning_window_minutes", CHECK_INTERVAL_SECONDS // 60)) * 60
+        time.sleep(max(60, interval))
 
 
 def start_auto_training(detectors):
-    thread = threading.Thread(
-        target=training_worker,
-        args=(detectors,),
-        name="auto-training-worker",
-        daemon=True
-    )
-
+    thread = threading.Thread(target=training_worker, args=(detectors,), name="auto-training-worker", daemon=True)
     thread.start()
-
     return thread

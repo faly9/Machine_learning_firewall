@@ -38,16 +38,16 @@ PORTSCAN_ALERT_COOLDOWN = int(
 # Machine Learning
 MODEL_PATH = os.getenv(
     "MODEL_PATH",
-    "models/random_forest_firewall.joblib"
+    "models/random_forest_firewall_v2.joblib"
 )
 
 # Base de données
 DB_PATH = os.getenv("DB_PATH", "data/firewall.db")
 
 # Sécurité et décisions
-AUTO_BLOCK = os.getenv(
-    "AUTO_BLOCK", "true"
-).strip().lower() in ("1", "true", "yes", "on")
+# ML detections are proposals only. An administrator approval is required
+# before Sentinel invokes the existing firewall block operation.
+AUTO_BLOCK = False
 
 ANOMALY_THRESHOLD = float(
     os.getenv("ANOMALY_THRESHOLD", "0.85")

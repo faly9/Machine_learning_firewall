@@ -12,6 +12,7 @@ from sklearn.metrics import accuracy_score, f1_score, classification_report
 from config import MODEL_PATH as CONFIG_MODEL_PATH
 from learning.dataset_manager import (
     FEATURES,
+    LABEL_ALIASES,
     RF_LABELS,
     get_validated_dataframe,
 )
@@ -77,11 +78,8 @@ def load_initial_dataset():
 
     y = df["Label"].astype(str).str.strip().str.upper()
 
-    # Normalisation de quelques labels usuels.
-    y = y.replace({
-        "NORMAL": "BENIGN",
-        "0": "BENIGN",
-    })
+    # Normalize in memory to the active model's supported classes.
+    y = y.replace(LABEL_ALIASES)
 
     data = X.copy()
     data["Label"] = y
@@ -186,33 +184,30 @@ def load_combined_dataset():
 
 
 def load_current_model():
-    """Charge le modèle actif au format attendu par Detectors."""
-
+    """Load the active RF, accepting the original estimator and wrapped candidates."""
     if not MODEL_PATH.exists():
-        raise FileNotFoundError(
-            f"Modèle actif introuvable : {MODEL_PATH}"
-        )
-
-    data = joblib.load(MODEL_PATH)
-
-    if not isinstance(data, dict):
-        raise ValueError(
-            "Le modèle actif n'est pas au format dictionnaire."
-        )
-
-    if "model" not in data or "features" not in data:
-        raise ValueError(
-            "Le fichier actif ne contient pas model et features."
-        )
-
+        raise FileNotFoundError(f"Active model not found: {MODEL_PATH}")
+    saved = joblib.load(MODEL_PATH)
+    if isinstance(saved, dict):
+        data = saved
+    else:
+        data = {
+            "model": saved,
+            "features": list(getattr(saved, "feature_names_in_", [])),
+            "classes": list(getattr(saved, "classes_", [])),
+        }
+    if not all(key in data for key in ("model", "features", "classes")):
+        raise ValueError("Active model file has no usable estimator metadata.")
     if list(data["features"]) != FEATURES:
-        raise ValueError(
-            "Le modèle actif n'utilise pas les 23 caractéristiques "
-            "attendues. Réentraînement annulé."
-        )
-
+        raise ValueError("Active model does not match the expected 23 features/order.")
+    if getattr(data["model"], "n_features_in_", None) != len(FEATURES):
+        raise ValueError("Active estimator has the wrong feature count.")
+    model_classes = [str(value) for value in getattr(data["model"], "classes_", [])]
+    saved_classes = [str(value) for value in data["classes"]]
+    if not model_classes or model_classes != saved_classes:
+        raise ValueError("Saved model classes do not match the estimator.")
+    data["classes"] = model_classes
     return data
-
 
 def evaluate_model(model, X_test, y_test, name):
     """Calcule les métriques sur le même jeu de test."""
@@ -334,7 +329,7 @@ def train():
         n_estimators=200,
         class_weight="balanced_subsample",
         random_state=42,
-        n_jobs=-1
+        n_jobs=1
     )
 
     candidate.fit(X_train, y_train)
