@@ -6,12 +6,13 @@ from scapy.all import AsyncSniffer
 
 from capture.flows import WindowAggregator
 from ml.detectors import Detectors
+from learning.alert_manager import evaluate_and_report
 
 from decision.engine import (
     evaluate,
     evaluate_behavior,
 )
-
+from learning.auto_training_service import start_auto_training
 from firewall.ipset_manager import ensure_set
 
 from config import (
@@ -133,6 +134,7 @@ def process_flows(aggregator, detectors):
                 features
             )
 
+            # 1. Analyse du flux par le moteur IA
             result = evaluate(
                 src_ip,
                 features,
@@ -144,6 +146,36 @@ def process_flows(aggregator, detectors):
                 src_ip,
                 result
             )
+
+            # 2. Préparer la raison du signalement
+            reasons = result.get("risk_reasons", [])
+
+            reason = "; ".join(
+                str(item) for item in reasons
+            ) or result.get(
+                "detail",
+                "Comportement suspect détecté par le moteur IA"
+            )
+
+            # 3. Envoyer une proposition à FastAPI
+            # uniquement si le risque et la classe le justifient.
+            alert_sent = evaluate_and_report(
+                source_ip=src_ip,
+                risk_score=result.get("risk_score", 0),
+                attack_type=result.get("rf_label", "UNKNOWN"),
+                reason=reason,
+                features=features
+            )
+
+            if alert_sent:
+
+                logging.warning(
+                    "ALERTE TRANSMISE A FASTAPI | IP=%s | "
+                    "CLASSE=%s | RISQUE=%s",
+                    src_ip,
+                    result.get("rf_label"),
+                    result.get("risk_score")
+                )
 
         except Exception:
 
@@ -217,7 +249,9 @@ def main():
     logging.info(
         "Random Forest et Half-Space Trees initialises."
     )
+    start_auto_training(detectors)
 
+    logging.info("Service d'auto-apprentissage demarre.")
     # --------------------------------------------------------
     # 4. File de réception
     # --------------------------------------------------------

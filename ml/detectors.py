@@ -11,14 +11,15 @@ from river import anomaly
 # CONFIGURATION DU MODELE RANDOM FOREST
 # ============================================================
 
+from config import MODEL_PATH as CONFIG_MODEL_PATH
+
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 
-MODEL_PATH = (
-    PROJECT_DIR
-    / "models"
-    / "random_forest_firewall.joblib"
-)
+MODEL_PATH = Path(CONFIG_MODEL_PATH)
 
+if not MODEL_PATH.is_absolute():
+    MODEL_PATH = PROJECT_DIR / MODEL_PATH
+    
 
 # Les 23 caractéristiques utilisées pendant l'entraînement.
 EXPECTED_FEATURES = [
@@ -275,3 +276,40 @@ class Detectors:
         self.hst_seen += 1
 
         return score
+
+    # ========================================================
+    # RECHARGEMENT DU RANDOM FOREST
+    # ========================================================
+
+    def reload_model(self):
+
+        model_data = joblib.load(MODEL_PATH)
+
+        if not isinstance(model_data, dict):
+            raise ValueError(
+                "Format incorrect du nouveau modèle."
+            )
+
+        new_features = list(model_data["features"])
+        new_classes = list(model_data["classes"])
+        new_rf = model_data["model"]
+
+        if new_features != EXPECTED_FEATURES:
+            raise ValueError(
+                "Le nouveau modèle n'utilise pas "
+                "les 23 caractéristiques attendues."
+            )
+
+        if getattr(new_rf, "n_features_in_", None) != 23:
+            raise ValueError(
+                "Nombre incorrect de caractéristiques."
+            )
+
+        # Remplacement du modèle uniquement après vérification.
+        self.rf = new_rf
+        self.features = new_features
+        self.classes = new_classes
+
+        print(
+            "[AUTO-LEARNING] Random Forest rechargé avec succès."
+        )
