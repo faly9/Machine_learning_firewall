@@ -1,16 +1,19 @@
 
 import json
+import logging
+import math
 import sqlite3
 from pathlib import Path
 
 from config import DB_PATH
+
+logger = logging.getLogger(__name__)
 
 
 # Les classes reconnues par le Random Forest
 VALID_LABELS = {
     "BENIGN",
     "BOTNET",
-    "BRUTE_FORCE",
     "DDOS",
     "DOS",
     "FTP_BRUTE_FORCE",
@@ -89,6 +92,38 @@ def connect():
             event_id INTEGER NOT NULL UNIQUE,
             imported_at DATETIME DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY(event_id) REFERENCES events(id)
+        )
+    """)
+
+    # Les décisions Sentinel sont conservées séparément des événements
+    # d'apprentissage: seul un blocage vérifié peut créer une ligne ici.
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS successful_blocks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_id INTEGER NOT NULL UNIQUE,
+            external_alert_id INTEGER NOT NULL UNIQUE,
+            source_ip TEXT NOT NULL,
+            attack_type TEXT NOT NULL,
+            risk_score REAL NOT NULL,
+            features_json TEXT NOT NULL,
+            block_type TEXT NOT NULL CHECK(block_type IN ('AUTO', 'MANUAL')),
+            block_status TEXT NOT NULL CHECK(block_status = 'SUCCESS'),
+            blocked_at TEXT NOT NULL,
+            block_reference TEXT NOT NULL UNIQUE,
+            imported_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY(event_id) REFERENCES events(id)
+        )
+    """)
+
+    # Historique de blocage, séparé des exemples d'entraînement à 23 valeurs.
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS blocked_ip_history (
+            external_alert_id INTEGER PRIMARY KEY,
+            ip_address TEXT NOT NULL,
+            attack_type TEXT,
+            blocked_at TEXT,
+            block_result TEXT,
+            imported_at DATETIME DEFAULT CURRENT_TIMESTAMP
         )
     """)
 
@@ -202,43 +237,128 @@ def add_feedback(event_id, label, comment=""):
         con.close()
 
 
-def import_external_feedback(alert_id, source_ip, predicted_label, label, features, comment=""):
-    """Importe une décision Sentinel une seule fois dans la base du moteur."""
-    from learning.dataset_manager import _clean_features
-    clean = _clean_features(features)
-    normalized = str(label).strip().upper()
-    if clean is None or normalized not in VALID_LABELS:
-        return None
+def import_blocked_ip_history(records):
+    """Store blocked-IP history without requiring model features."""
+    import ipaddress
+
+    imported = 0
     con = connect()
     try:
-        existing = con.execute(
-            "SELECT event_id FROM imported_feedback WHERE external_alert_id = ?",
-            (int(alert_id),),
-        ).fetchone()
-        if existing:
-            return int(existing["event_id"])
-        values = {
-            "src_ip": source_ip, "decision": "IMPORTED_FEEDBACK",
-            "rf_label": str(predicted_label or "UNKNOWN"), "anomaly_score": None,
-            "detail": f"Retour Sentinel #{alert_id}",
-            "features_json": json.dumps(clean, allow_nan=False),
-            "detection_type": "ADMIN_FEEDBACK",
-            "external_alert_id": int(alert_id),
-            "duration": clean.get("Flow Duration"),
-            "packets": clean.get("Total Fwd Packets", 0) + clean.get("Total Backward Packets", 0),
-            "bytes": clean.get("Total Length of Fwd Packets", 0) + clean.get("Total Length of Bwd Packets", 0),
-            "syn_packets": clean.get("SYN Flag Count"),
-        }
-        columns = {row["name"] for row in con.execute("PRAGMA table_info(events)")}
-        selected = [(key, value) for key, value in values.items() if key in columns]
-        column_sql = ", ".join(f'"{key}"' for key, _ in selected)
-        marks = ", ".join("?" for _ in selected)
-        cursor = con.execute(f"INSERT INTO events ({column_sql}) VALUES ({marks})", [value for _, value in selected])
-        event_id = cursor.lastrowid
-        con.execute("INSERT INTO event_feedback (event_id, validated_label, comment) VALUES (?, ?, ?)", (event_id, normalized, comment))
-        con.execute("INSERT INTO imported_feedback (external_alert_id, event_id) VALUES (?, ?)", (int(alert_id), event_id))
+        for record in records:
+            if not isinstance(record, dict):
+                continue
+            try:
+                alert_id = int(record.get("external_alert_id"))
+                address = str(ipaddress.IPv4Address(record.get("ip_address")))
+            except (TypeError, ValueError):
+                continue
+            if alert_id <= 0:
+                continue
+            cursor = con.execute("""
+                INSERT OR IGNORE INTO blocked_ip_history
+                    (external_alert_id, ip_address, attack_type, blocked_at, block_result)
+                VALUES (?, ?, ?, ?, ?)
+            """, (
+                alert_id, address,
+                str(record.get("attack_type") or "UNKNOWN").strip().upper(),
+                str(record.get("blocked_at") or ""),
+                str(record.get("block_result") or ""),
+            ))
+            imported += cursor.rowcount == 1
         con.commit()
-        return event_id
+        return imported
+    finally:
+        con.close()
+
+
+def was_previously_blocked(ip):
+    """Return whether Sentinel has a successful block record for this IP."""
+    con = connect()
+    try:
+        return con.execute(
+            "SELECT 1 FROM blocked_ip_history WHERE ip_address=? LIMIT 1",
+            (str(ip),),
+        ).fetchone() is not None
+    finally:
+        con.close()
+
+
+def import_successful_block(
+    alert_id, event_id, source_ip, attack_type, risk_score, features,
+    block_type, blocked_at, block_reference,
+):
+    """Import one verified block only when it matches a complete local event."""
+    from learning.dataset_manager import FEATURES, _clean_features
+
+    if not event_id or not alert_id or block_type not in {"AUTO", "MANUAL"}:
+        logger.warning("Blocage Sentinel ignoré: identifiant ou type de blocage invalide")
+        return False
+    try:
+        event_id = int(event_id)
+        alert_id = int(alert_id)
+    except (TypeError, ValueError):
+        logger.warning("Blocage Sentinel ignoré: identifiant d'événement/alerte invalide")
+        return False
+    label = str(attack_type or "").strip().upper()
+    if label == "PORTSCAN_BEHAVIOR":
+        label = "PORTSCAN"
+    if label not in VALID_LABELS - {"BENIGN", "PORTSCAN_BEHAVIOR"}:
+        logger.warning("Blocage Sentinel ignoré: classe d'attaque invalide (%s)", label)
+        return False
+    try:
+        score = float(risk_score)
+        if not math.isfinite(score) or not 0 <= score <= 100:
+            return False
+        clean = _clean_features(features)
+        if clean is None or list(clean) != FEATURES:
+            logger.warning("Blocage Sentinel ignoré: 23 caractéristiques absentes ou invalides (alerte=%s)", alert_id)
+            return False
+    except (TypeError, ValueError):
+        logger.warning("Blocage Sentinel ignoré: score de risque invalide (alerte=%s)", alert_id)
+        return False
+    if not blocked_at or not block_reference:
+        logger.warning("Blocage Sentinel ignoré: date ou référence de blocage absente (alerte=%s)", alert_id)
+        return False
+
+    con = connect()
+    try:
+        event = con.execute(
+            "SELECT src_ip, rf_label, risk_score, features_json FROM events WHERE id=?",
+            (int(event_id),),
+        ).fetchone()
+        if not event:
+            logger.warning("Blocage Sentinel ignoré: event_id=%s absent de la base du moteur", event_id)
+            return False
+        event_label = str(event["rf_label"] or "").strip().upper()
+        if event_label == "PORTSCAN_BEHAVIOR":
+            event_label = "PORTSCAN"
+        if str(event["src_ip"]) != str(source_ip) or event_label != label:
+            logger.warning("Blocage Sentinel ignoré: IP/classe ne correspond pas à l'événement %s", event_id)
+            return False
+        try:
+            event_features = _clean_features(json.loads(event["features_json"] or "{}"))
+        except (TypeError, json.JSONDecodeError):
+            event_features = None
+        if event_features is None or event_features != clean:
+            logger.warning("Blocage Sentinel ignoré: caractéristiques absentes ou différentes pour l'événement %s", event_id)
+            return False
+        event_score = event["risk_score"]
+        if event_score is not None and not math.isclose(float(event_score), score, rel_tol=0, abs_tol=0.01):
+            logger.warning("Blocage Sentinel ignoré: score différent pour l'événement %s", event_id)
+            return False
+        cursor = con.execute("""
+            INSERT OR IGNORE INTO successful_blocks (
+                event_id, external_alert_id, source_ip, attack_type,
+                risk_score, features_json, block_type, block_status,
+                blocked_at, block_reference
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'SUCCESS', ?, ?)
+        """, (
+            int(event_id), int(alert_id), str(source_ip), label, score,
+            json.dumps(clean, ensure_ascii=False, allow_nan=False),
+            block_type, str(blocked_at), str(block_reference),
+        ))
+        con.commit()
+        return cursor.rowcount == 1
     finally:
         con.close()
 

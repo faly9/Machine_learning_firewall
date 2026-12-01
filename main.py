@@ -76,6 +76,8 @@ def _report_behavior_alert(alert, result):
         reason=reason,
         features=alert.get("features"),
         blockable=alert.get("blockable", True),
+        event_id=result.get("event_id"),
+        previously_blocked=result.get("previously_blocked", False),
     )
     if sent:
         logging.warning(
@@ -183,7 +185,9 @@ def process_flows(aggregator, detectors):
                 risk_score=result.get("risk_score", 0),
                 attack_type=result.get("rf_label", "UNKNOWN"),
                 reason=reason,
-                features=features
+                features=features,
+                event_id=result.get("event_id"),
+                previously_blocked=result.get("previously_blocked", False),
             )
 
             if alert_sent:

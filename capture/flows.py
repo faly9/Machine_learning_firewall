@@ -1,4 +1,5 @@
 from collections import defaultdict, deque
+import logging
 import math
 from time import monotonic
 from statistics import mean, pstdev
@@ -41,6 +42,8 @@ FEATURES = [
     "act_data_pkt_fwd",
     "min_seg_size_forward"
 ]
+
+logger = logging.getLogger(__name__)
 
 
 class WindowAggregator:
@@ -188,6 +191,116 @@ class WindowAggregator:
 
         self.behavior_alerts.append(alert)
 
+    def _attach_flow_features(self, alert):
+        """Attach features from the exact flow or its observed attack window."""
+        src_ip = alert.get("src_ip")
+        dst_ip = alert.get("dst_ip")
+        src_port = alert.get("source_port")
+        dst_port = alert.get("destination_port")
+        protocol = alert.get("protocol")
+        if (
+            not src_ip or src_ip == "MULTIPLE" or dst_ip is None
+            or src_port is None or dst_port is None or protocol is None
+        ):
+            return alert
+
+        matches = []
+        for flow in self.flows.values():
+            if (
+                flow["src_ip"] == src_ip
+                and flow["dst_ip"] == dst_ip
+                and flow["src_port"] == int(src_port)
+                and flow["dst_port"] == int(dst_port)
+                and flow["protocol"] == int(protocol)
+                and flow["fwd_packets"] + flow["bwd_packets"] >= self.min_packets
+            ):
+                matches.append(flow)
+        if len(matches) == 1:
+            features = self._build_features(matches[0])
+        else:
+            features = self._build_behavior_window_features(alert)
+            if features is None:
+                return alert
+        if len(features) != len(FEATURES) or set(features) != set(FEATURES):
+            return alert
+        alert["features"] = features
+        logger.info(
+            "[AUTO-LEARNING] Caractéristiques rattachées à l'alerte %s : %d/%d (src=%s dst=%s:%s)",
+            alert.get("detection"), len(features), len(FEATURES),
+            src_ip, dst_ip, dst_port,
+        )
+        return alert
+
+    def _build_behavior_window_features(self, alert):
+        """Summarize measured packets when an attack spans several 5-tuples."""
+        src_ip, dst_ip = alert.get("src_ip"), alert.get("dst_ip")
+        protocol = alert.get("protocol")
+        if not src_ip or not dst_ip or protocol is None:
+            return None
+        matching = [
+            flow for flow in self.flows.values()
+            if flow["src_ip"] == src_ip
+            and flow["dst_ip"] == dst_ip
+            and flow["protocol"] == int(protocol)
+        ]
+        fwd_packets = sum(flow["fwd_packets"] for flow in matching)
+        bwd_packets = sum(flow["bwd_packets"] for flow in matching)
+        packet_count = fwd_packets + bwd_packets
+        if packet_count < self.min_packets:
+            return None
+
+        timestamps = sorted(t for flow in matching for t in flow["timestamps"])
+        if not timestamps:
+            return None
+        duration = max(0.0, timestamps[-1] - timestamps[0])
+        fwd_bytes = sum(flow["fwd_bytes"] for flow in matching)
+        bwd_bytes = sum(flow["bwd_bytes"] for flow in matching)
+        total_bytes = fwd_bytes + bwd_bytes
+        fwd_lengths = [n for flow in matching for n in flow["fwd_lengths"]]
+        bwd_lengths = [n for flow in matching for n in flow["bwd_lengths"]]
+        packet_lengths = fwd_lengths + bwd_lengths
+        iats = [(timestamps[i] - timestamps[i - 1]) * 1_000_000 for i in range(1, len(timestamps))]
+        init_flows = sorted(
+            (flow for flow in matching if flow["timestamps"]),
+            key=lambda flow: min(flow["timestamps"]),
+        )
+        init_fwd = next((flow["init_win_fwd"] for flow in init_flows if flow["init_win_fwd"] != -1), -1)
+        init_bwd = next((flow["init_win_bwd"] for flow in init_flows if flow["init_win_bwd"] != -1), -1)
+        segment_sizes = [flow["min_seg_size_forward"] for flow in matching if flow["min_seg_size_forward"] is not None]
+        destination_port = alert.get("destination_port")
+        if destination_port is None:
+            busiest = max(matching, key=lambda flow: flow["fwd_packets"] + flow["bwd_packets"])
+            destination_port = busiest["dst_port"]
+
+        features = {
+            "Destination Port": float(destination_port),
+            "Flow Duration": float(duration * 1_000_000),
+            "Total Fwd Packets": float(fwd_packets),
+            "Total Backward Packets": float(bwd_packets),
+            "Total Length of Fwd Packets": float(fwd_bytes),
+            "Total Length of Bwd Packets": float(bwd_bytes),
+            "Flow Bytes/s": float(total_bytes / duration if duration else 0.0),
+            "Flow Packets/s": float(packet_count / duration if duration else 0.0),
+            "SYN Flag Count": float(sum(flow["syn"] for flow in matching)),
+            "ACK Flag Count": float(sum(flow["ack"] for flow in matching)),
+            "RST Flag Count": float(sum(flow["rst"] for flow in matching)),
+            "FIN Flag Count": float(sum(flow["fin"] for flow in matching)),
+            "Down/Up Ratio": float(bwd_packets / fwd_packets if fwd_packets else 0.0),
+            "Average Packet Size": float(total_bytes / packet_count if packet_count else 0.0),
+            "Packet Length Mean": float(mean(packet_lengths) if packet_lengths else 0.0),
+            "Fwd Packet Length Max": float(max(fwd_lengths) if fwd_lengths else 0.0),
+            "Bwd Packet Length Max": float(max(bwd_lengths) if bwd_lengths else 0.0),
+            "Flow IAT Mean": float(mean(iats) if iats else 0.0),
+            "Flow IAT Std": float(pstdev(iats) if len(iats) > 1 else 0.0),
+            "Init_Win_bytes_forward": float(init_fwd),
+            "Init_Win_bytes_backward": float(init_bwd),
+            "act_data_pkt_fwd": float(sum(flow["act_data_pkt_fwd"] for flow in matching)),
+            "min_seg_size_forward": float(min(segment_sizes) if segment_sizes else 0),
+        }
+        if not all(math.isfinite(value) for value in features.values()):
+            return None
+        return features
+
     # ========================================================
     # DETECTION PORT SCAN
     # ========================================================
@@ -196,7 +309,9 @@ class WindowAggregator:
         self,
         src_ip,
         dst_ip,
+        src_port,
         dst_port,
+        protocol,
         timestamp
     ):
 
@@ -238,14 +353,17 @@ class WindowAggregator:
             "ports": sorted(unique_ports),
             "window_seconds": PORTSCAN_WINDOW_SECONDS,
             "detection": "PORTSCAN_BEHAVIOR",
-            "decision": "MALICIOUS"
+            "decision": "MALICIOUS",
+            "source_port": int(src_port),
+            "destination_port": int(dst_port),
+            "protocol": int(protocol),
         }
 
         self.portscan_alerts.append(alert)
 
     def flush_portscan_alerts(self):
 
-        alerts = self.portscan_alerts[:]
+        alerts = [self._attach_flow_features(alert) for alert in self.portscan_alerts]
         self.portscan_alerts.clear()
 
         return alerts
@@ -258,6 +376,7 @@ class WindowAggregator:
         self,
         src_ip,
         dst_ip,
+        src_port,
         dst_port,
         timestamp
     ):
@@ -311,7 +430,9 @@ class WindowAggregator:
             timestamp,
             decision="SUSPECT",
             attempts=len(events),
-            destination_port=dst_port
+            destination_port=dst_port,
+            source_port=src_port,
+            protocol=6,
         )
 
     # ========================================================
@@ -412,7 +533,10 @@ class WindowAggregator:
                 ),
                 timestamp,
                 decision="MALICIOUS",
-                packet_count=len(source_events)
+                packet_count=len(source_events),
+                source_port=src_port,
+                destination_port=dst_port,
+                protocol=protocol,
             )
 
         # ----------------------------------------------------
@@ -436,7 +560,10 @@ class WindowAggregator:
                 ),
                 timestamp,
                 decision="MALICIOUS",
-                packet_count=len(source_syn_events)
+                packet_count=len(source_syn_events),
+                source_port=src_port,
+                destination_port=dst_port,
+                protocol=protocol,
             )
 
         # ----------------------------------------------------
@@ -500,6 +627,7 @@ class WindowAggregator:
             self._observe_service(
                 src_ip,
                 dst_ip,
+                src_port,
                 dst_port,
                 timestamp
             )
@@ -508,7 +636,7 @@ class WindowAggregator:
 
     def flush_behavior_alerts(self):
 
-        alerts = self.behavior_alerts[:]
+        alerts = [self._attach_flow_features(alert) for alert in self.behavior_alerts]
         self.behavior_alerts.clear()
 
         return alerts
@@ -610,7 +738,9 @@ class WindowAggregator:
                 self._observe_portscan(
                     ip.src,
                     ip.dst,
+                    src_port,
                     dst_port,
+                    protocol,
                     timestamp
                 )
 

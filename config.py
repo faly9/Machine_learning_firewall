@@ -17,7 +17,7 @@ def csv_set(name, default=""):
 INTERFACE = os.getenv("INTERFACE", "enp0s3")
 CAPTURE_FILTER = os.getenv(
     "CAPTURE_FILTER",
-    "host  192.168.1.20"
+    "host  192.168.1.11"
 )
 
 # Agrégation des flux

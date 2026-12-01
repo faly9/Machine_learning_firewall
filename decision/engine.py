@@ -10,7 +10,8 @@ from firewall.ipset_manager import (
 
 from storage.db import (
     add_event,
-    update_event_risk
+    update_event_risk,
+    was_previously_blocked,
 )
 
 from learning.risk_scoring import calculate_ip_risk
@@ -109,6 +110,8 @@ def _calculate_risk_and_block(src_ip, event_id):
 
 def evaluate(src_ip, features, detectors):
 
+    previously_blocked = was_previously_blocked(src_ip)
+
     # Classification Random Forest
     rf_label = detectors.classify(features)
 
@@ -150,7 +153,10 @@ def evaluate(src_ip, features, detectors):
         rf_label=normalized_label,
         anomaly_score=anomaly_score,
         features=features,
-        detail="Détection par Random Forest et Half-Space Trees",
+        detail=(
+            "Détection par Random Forest et Half-Space Trees"
+            + (" | IP déjà bloquée dans l'historique Sentinel" if previously_blocked else "")
+        ),
         detection_type="ML"
     )
 
@@ -163,6 +169,10 @@ def evaluate(src_ip, features, detectors):
         event_id
     )
 
+    reasons = list(risk["reasons"])
+    if previously_blocked:
+        reasons.append("IP déjà bloquée dans l'historique Sentinel")
+
     return {
         "event_id": event_id,
         "src_ip": src_ip,
@@ -171,8 +181,9 @@ def evaluate(src_ip, features, detectors):
         "anomaly_score": anomaly_score,
         "risk_score": risk["risk_score"],
         "risk_threshold": risk["threshold"],
-        "risk_reasons": risk["reasons"],
-        "detail": block_detail
+        "risk_reasons": reasons,
+        "detail": block_detail,
+        "previously_blocked": previously_blocked,
     }
 
 
@@ -201,11 +212,17 @@ def evaluate_behavior(alert):
         decision = "SUSPECT"
 
     dst_ip = alert.get("dst_ip")
+    previously_blocked = (
+        src_ip.upper() != "MULTIPLE"
+        and was_previously_blocked(src_ip)
+    )
 
     detail = alert.get(
         "detail",
         f"Détection comportementale : {detection}"
     )
+    if previously_blocked:
+        detail += " | IP déjà bloquée dans l'historique Sentinel"
 
     # Informations complémentaires
     if alert.get("attempts") is not None:
@@ -266,6 +283,10 @@ def evaluate_behavior(alert):
         event_id
     )
 
+    reasons = list(risk["reasons"])
+    if previously_blocked:
+        reasons.append("IP déjà bloquée dans l'historique Sentinel")
+
     return {
         "event_id": event_id,
         "src_ip": src_ip,
@@ -275,9 +296,10 @@ def evaluate_behavior(alert):
         "rf_label": rf_label,
         "risk_score": risk["risk_score"],
         "risk_threshold": risk["threshold"],
-        "risk_reasons": risk["reasons"],
+        "risk_reasons": reasons,
         "detail": detail,
-        "block_detail": block_detail
+        "block_detail": block_detail,
+        "previously_blocked": previously_blocked,
     }
 
 

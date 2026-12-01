@@ -14,7 +14,7 @@ from learning.dataset_manager import (
     FEATURES,
     LABEL_ALIASES,
     RF_LABELS,
-    get_validated_dataframe,
+    get_successful_block_dataframe,
 )
 
 
@@ -133,14 +133,14 @@ def load_initial_dataset():
     return X, y
 
 
-def load_feedback_dataset():
-    """Récupère les exemples validés dans SQLite."""
+def load_blocked_dataset():
+    """Récupère les exemples de blocages réussis vérifiés dans SQLite."""
 
-    print("[2] Chargement des événements validés...")
+    print("[2] Chargement des blocages réussis...")
 
-    X, y = get_validated_dataframe()
+    X, y = get_successful_block_dataframe()
 
-    print("[SQLITE] Exemples validés :", len(X))
+    print("[SQLITE] Blocages exploitables :", len(X))
 
     return X, y
 
@@ -149,15 +149,15 @@ def load_combined_dataset():
     """Fusionne le dataset initial et les événements validés."""
 
     X_initial, y_initial = load_initial_dataset()
-    X_feedback, y_feedback = load_feedback_dataset()
+    X_blocks, y_blocks = load_blocked_dataset()
 
     X = pd.concat(
-        [X_initial, X_feedback],
+        [X_initial, X_blocks],
         ignore_index=True
     )
 
     y = pd.concat(
-        [y_initial, y_feedback],
+        [y_initial, y_blocks],
         ignore_index=True
     )
 
@@ -384,7 +384,7 @@ def train():
     save_candidate_atomically(candidate_data)
 
     print("[SUCCÈS] Nouveau modèle enregistré :", MODEL_PATH)
-    print("[INFO] Redémarre le firewall pour charger ce modèle.")
+    print("[INFO] Le service d'auto-apprentissage recharge le modèle actif après installation.")
 
     return True
 

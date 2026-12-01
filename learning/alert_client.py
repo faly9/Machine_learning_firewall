@@ -16,7 +16,8 @@ API_URL = os.getenv(
 API_KEY = os.getenv("SMART_FW_API_KEY", "")
 
 ALERT_ENDPOINT = f"{API_URL}/api/v1/ai/alerts"
-FEEDBACK_ENDPOINT = f"{API_URL}/api/v1/ai/learning/feedback"
+BLOCKED_EVENTS_ENDPOINT = f"{API_URL}/api/v1/ai/learning/feedback"
+BLOCKED_IPS_ENDPOINT = f"{API_URL}/api/v1/ai/learning/blocked-ips"
 AUTOMATION_ENDPOINT = f"{API_URL}/api/v1/ai/automation"
 
 
@@ -33,14 +34,14 @@ def get_automation_settings():
         return None
 
 
-def sync_feedback():
-    """Pull administrator decisions into the engine database exactly once."""
+def sync_blocked_events():
+    """Import verified Sentinel blocks, never administrative decisions alone."""
     if not API_KEY:
         logger.warning("SMART_FW_API_KEY absent; synchronisation du feedback suspendue")
         return 0
-    from storage.db import import_external_feedback
+    from storage.db import import_successful_block
 
-    request = urllib.request.Request(FEEDBACK_ENDPOINT, headers={"X-API-Key": API_KEY})
+    request = urllib.request.Request(BLOCKED_EVENTS_ENDPOINT, headers={"X-API-Key": API_KEY})
     try:
         with urllib.request.urlopen(request, timeout=10) as response:
             records = json.loads(response.read().decode("utf-8"))
@@ -50,18 +51,49 @@ def sync_feedback():
         for record in records:
             if not isinstance(record, dict) or not record.get("alert_id"):
                 continue
-            event_id = import_external_feedback(
-                alert_id=record["alert_id"],
+            if str(record.get("alert_status", "")).lower() != "blocked":
+                continue
+            if record.get("block_status") != "SUCCESS":
+                continue
+            if str(record.get("block_type", "")).upper() not in {"AUTO", "MANUAL"}:
+                continue
+            event_id = import_successful_block(
+                alert_id=record.get("external_alert_id", record["alert_id"]),
+                event_id=record.get("event_id"),
                 source_ip=record.get("ip_address"),
-                predicted_label=record.get("predicted_label"),
-                label=record.get("confirmed_label", ""),
+                attack_type=record.get("attack_type"),
+                risk_score=record.get("risk_score"),
                 features=record.get("features"),
-                comment=record.get("comment") or "",
+                block_type=record.get("block_type"),
+                blocked_at=record.get("blocked_at"),
+                block_reference=record.get("block_reference"),
             )
-            imported += event_id is not None
+            imported += event_id is True
+        logger.info("[AUTO-LEARNING] Blocages Sentinel exploitables importés: %s", imported)
         return imported
     except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError):
         logger.exception("Échec de la synchronisation des feedbacks Sentinel")
+        return 0
+
+
+def sync_blocked_ip_history():
+    """Sync Sentinel block history separately from 23-feature training data."""
+    if not API_KEY:
+        logger.warning("SMART_FW_API_KEY absent; mémoire des IP bloquées suspendue")
+        return 0
+    from storage.db import import_blocked_ip_history
+
+    request = urllib.request.Request(BLOCKED_IPS_ENDPOINT, headers={"X-API-Key": API_KEY})
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            records = json.loads(response.read().decode("utf-8"))
+        if not isinstance(records, list):
+            raise ValueError("Réponse historique des blocages invalide")
+        imported = import_blocked_ip_history(records)
+        logger.info("[BLOCK-MEMORY] Historique des IP bloquées synchronisé : %s nouveau(x)", imported)
+        return imported
+    except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError):
+        logger.exception("Échec de la synchronisation de l'historique des IP bloquées")
         return 0
 
 
@@ -72,6 +104,8 @@ def send_alert(
     reason,
     features=None,
     blockable=True,
+    event_id=None,
+    previously_blocked=False,
 ):
     """
     Transmet une proposition de blocage à FastAPI.
@@ -105,6 +139,8 @@ def send_alert(
             "features": features or {},
             "source": "intelligent-firewall",
             "blockable": bool(blockable and not is_collective),
+            "event_id": event_id,
+            "previously_blocked": bool(previously_blocked),
         }
 
         data = json.dumps(payload).encode("utf-8")

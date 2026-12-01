@@ -9,20 +9,16 @@ from storage.db import connect
 # Labels after in-memory normalization to the estimator's classes.
 RF_LABELS = {
     "BENIGN",
-    "BRUTE_FORCE",
+    "BOTNET",
     "DDOS",
     "DOS",
+    "FTP_BRUTE_FORCE",
+    "INFILTRATION",
     "PORTSCAN",
+    "SSH_BRUTE_FORCE",
     "WEB_ATTACK",
 }
-
-LABEL_ALIASES = {
-    "NORMAL": "BENIGN",
-    "0": "BENIGN",
-    "FTP_BRUTE_FORCE": "BRUTE_FORCE",
-    "SSH_BRUTE_FORCE": "BRUTE_FORCE",
-    "PORTSCAN_BEHAVIOR": "PORTSCAN",
-}
+LABEL_ALIASES = {"PORTSCAN_BEHAVIOR": "PORTSCAN"}
 
 FEATURES = [
     "Destination Port",
@@ -68,6 +64,8 @@ def _clean_features(raw_features):
     clean = {}
 
     for name in FEATURES:
+        if isinstance(raw_features[name], bool) or not isinstance(raw_features[name], (int, float)):
+            return None
         try:
             value = float(raw_features[name])
         except (TypeError, ValueError):
@@ -85,10 +83,10 @@ def _clean_features(raw_features):
     return clean
 
 
-def get_validated_samples():
+def get_successful_block_samples():
     """
-    Récupère uniquement les événements qui possèdent
-    une étiquette validée et les 23 caractéristiques.
+    Compatibilité historique: ne retourne désormais que les blocages
+    réussis possédant un label d'attaque et les 23 caractéristiques.
     """
 
     connection = connect()
@@ -96,20 +94,24 @@ def get_validated_samples():
     try:
         rows = connection.execute("""
             SELECT
-                e.id,
-                e.features_json,
-                f.id AS feedback_id,
-                f.validated_label,
-                e.decision,
-                e.detection_type,
-                e.detail
+                e.id AS event_id,
+                b.id AS block_id,
+                b.features_json,
+                b.attack_type AS validated_label,
+                b.block_status,
+                b.block_type,
+                b.source_ip,
+                e.src_ip
             FROM events AS e
-            INNER JOIN event_feedback AS f
-                ON f.event_id = e.id
-            WHERE e.features_json IS NOT NULL
+            INNER JOIN successful_blocks AS b
+                ON b.event_id = e.id
+            WHERE b.block_status = 'SUCCESS'
+              AND b.features_json IS NOT NULL
+              AND b.attack_type != 'BENIGN'
               AND UPPER(COALESCE(e.decision, '')) NOT LIKE '%TEST%'
               AND UPPER(COALESCE(e.detection_type, '')) NOT LIKE '%TEST%'
               AND UPPER(COALESCE(e.detail, '')) NOT LIKE '%TEST%'
+              AND UPPER(COALESCE(e.detection_type, '')) NOT LIKE '%DEMO%'
             ORDER BY e.id
         """).fetchall()
 
@@ -140,9 +142,13 @@ def get_validated_samples():
             skipped += 1
             continue
 
+        if str(row["source_ip"]) != str(row["src_ip"]):
+            skipped += 1
+            continue
+
         samples.append({
-            "event_id": row["id"],
-            "feedback_id": row["feedback_id"],
+            "event_id": row["event_id"],
+            "block_id": row["block_id"],
             "label": label,
             "features": features,
         })
@@ -157,10 +163,15 @@ def get_validated_samples():
     return samples
 
 
-def get_validated_dataframe():
-    """Retourne X et y prêts pour scikit-learn."""
+def get_validated_samples():
+    """Backward-compatible name; results are successful blocks only."""
+    return get_successful_block_samples()
 
-    samples = get_validated_samples()
+
+def get_successful_block_dataframe():
+    """Retourne les blocages réussis vérifiés prêts pour scikit-learn."""
+
+    samples = get_successful_block_samples()
 
     if not samples:
         return pd.DataFrame(columns=FEATURES), pd.Series(dtype=str)
@@ -177,3 +188,8 @@ def get_validated_dataframe():
     )
 
     return X, y
+
+
+def get_validated_dataframe():
+    """Ancien nom conservé pour compatibilité; seules les règles de blocage comptent."""
+    return get_successful_block_dataframe()

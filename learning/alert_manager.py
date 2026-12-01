@@ -12,6 +12,8 @@ def evaluate_and_report(
     reason,
     features=None,
     blockable=True,
+    event_id=None,
+    previously_blocked=False,
 ):
     """
     Signale les IP présentant un risque élevé.
@@ -29,6 +31,16 @@ def evaluate_and_report(
     if risk_score is None and is_collective_ddos:
         risk_score = 100
 
+    if previously_blocked:
+        if risk_score is None or risk_score < RISK_THRESHOLD:
+            risk_score = 100
+        if str(attack_type).upper() in {"BENIGN", "NORMAL", "UNKNOWN", "0", ""}:
+            attack_type = "PREVIOUSLY_BLOCKED_IP"
+        reason = (
+            "Adresse déjà bloquée auparavant; nouveau trafic observé. "
+            + str(reason or "")
+        )
+
     if risk_score is None or risk_score < RISK_THRESHOLD:
         return False
 
@@ -42,4 +54,6 @@ def evaluate_and_report(
         reason=reason,
         features=features,
         blockable=blockable,
+        event_id=event_id,
+        previously_blocked=previously_blocked,
     )
